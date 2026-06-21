@@ -1,8 +1,13 @@
 package com.example.collaborative_whiteboard_18.service;
 
+import com.example.collaborative_whiteboard_18.model.MeetingState;
 import com.example.collaborative_whiteboard_18.model.Participant;
+import com.example.collaborative_whiteboard_18.model.Permission;
+import com.example.collaborative_whiteboard_18.model.Role;
 import com.example.collaborative_whiteboard_18.model.WhiteboardSession;
 import com.example.collaborative_whiteboard_18.repository.WhiteboardSessionRepository;
+import com.example.collaborative_whiteboard_18.util.AuthorizationException;
+import com.example.collaborative_whiteboard_18.util.NotFoundException;
 import com.mongodb.BasicDBObject;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -21,6 +26,7 @@ public class SessionService {
 
     private final WhiteboardSessionRepository sessionRepository;
     private final MongoTemplate mongoTemplate;
+    private final AuthorizationService authorizationService;
 
     // ── Create ───────────────────────────────────────────────────────────────
     public WhiteboardSession createSession(String name, String ownerName, String ownerId) {
@@ -94,19 +100,52 @@ public class SessionService {
     }
 
     // ── Delete ───────────────────────────────────────────────────────────────
-    public void deleteSession(String sessionId) {
+    /** Authorized workspace deletion (OWNER only). */
+    public void deleteSession(String sessionId, String callerId) {
+        authorizationService.authorize(sessionId, callerId, Permission.DELETE_WORKSPACE, false);
         sessionRepository.deleteById(sessionId);
     }
 
-    // ── Status / Toggle ──────────────────────────────────────────────────────
+    // ── Lifecycle state machine ────────────────────────────────────────────────
     /**
-     * Set a lifecycle status. Accepts any value from the frontend:
-     * ACTIVE, INACTIVE, PAUSED, ENDED, ARCHIVED, etc.
+     * System-level state change (no caller authorization) that still enforces
+     * the lifecycle state machine. Used by reconnection/grace-timer logic.
      */
-    public WhiteboardSession toggleSession(String sessionId, String newStatus) {
-        WhiteboardSession session = sessionRepository.findById(sessionId)
-                .orElseThrow(() -> new RuntimeException("Session not found: " + sessionId));
-        session.setStatus(newStatus);
+    public WhiteboardSession setState(String sessionId, MeetingState target) {
+        WhiteboardSession session = findOrThrow(sessionId);
+        MeetingState current = session.lifecycleState();
+        if (current == target) return session;
+        if (!current.canTransitionTo(target)) {
+            throw new IllegalStateException("Illegal meeting transition " + current + " → " + target);
+        }
+        session.setStatus(target.name());
+        return sessionRepository.save(session);
+    }
+
+    /**
+     * Caller-authorized lifecycle transition. The required permission depends on
+     * the target state; the transition itself must be legal per the state machine.
+     */
+    public WhiteboardSession transitionState(String sessionId, String callerId, MeetingState target) {
+        Permission needed = switch (target) {
+            case ENDED, ARCHIVED -> Permission.END_MEETING;
+            case ACTIVE, INACTIVE, PAUSED, CREATED -> Permission.ACTIVATE_MEETING;
+        };
+        authorizationService.authorize(sessionId, callerId, needed, false);
+        return setState(sessionId, target);
+    }
+
+    public WhiteboardSession setLock(String sessionId, String callerId, boolean locked) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.LOCK_BOARD, false);
+        session.setLocked(locked);
+        return sessionRepository.save(session);
+    }
+
+    public WhiteboardSession setParticipantEditing(String sessionId, String callerId, boolean enabled) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.MANAGE_PERMISSIONS, false);
+        session.setParticipantEditingEnabled(enabled);
         return sessionRepository.save(session);
     }
 
@@ -132,6 +171,13 @@ public class SessionService {
         if (opt.isEmpty()) return Optional.empty();
 
         WhiteboardSession session = opt.get();
+
+        // Joins are blocked once a meeting has ended/archived until reactivated.
+        MeetingState state = session.lifecycleState();
+        if (state == MeetingState.ENDED || state.isTerminal()) {
+            throw new AuthorizationException("Meeting is " + state + "; new joins are blocked");
+        }
+
         boolean alreadyIn = session.getParticipants().stream()
                 .anyMatch(p -> p.getUserId().equals(userId));
 
@@ -139,7 +185,8 @@ public class SessionService {
             session.getParticipants().add(
                     Participant.builder()
                             .userId(userId)
-                            .role("EDITOR")
+                            // Default join role can draw/present; owner may demote.
+                            .role(Role.PRESENTER.name())
                             .isOnline(true)
                             .build()
             );
@@ -147,40 +194,123 @@ public class SessionService {
         return Optional.of(sessionRepository.save(session));
     }
 
+    /** A user removing themselves. No special permission required. */
     public void leaveSession(String sessionId, String userId) {
-        WhiteboardSession session = sessionRepository.findById(sessionId)
-                .orElseThrow(() -> new RuntimeException("Session not found"));
+        WhiteboardSession session = findOrThrow(sessionId);
         session.getParticipants().removeIf(p -> p.getUserId().equals(userId));
         sessionRepository.save(session);
     }
 
-    public void removeUser(String sessionId, String userId) {
-        leaveSession(sessionId, userId);
+    // ── Moderation / RBAC mutations ─────────────────────────────────────────────
+    /** Forcibly remove another user (OWNER/ADMIN). Cannot remove a peer/owner. */
+    public WhiteboardSession removeUser(String sessionId, String callerId, String targetUserId) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.REMOVE_USERS, false);
+        Role callerRole = authorizationService.requireRole(session, callerId);
+        Role targetRole = roleOf(session, targetUserId);
+        if (targetRole == Role.OWNER) {
+            throw new AuthorizationException("Cannot remove the owner");
+        }
+        authorizationService.requireOutranks(callerRole, targetRole, "remove");
+        session.getParticipants().removeIf(p -> p.getUserId().equals(targetUserId));
+        return sessionRepository.save(session);
     }
 
-    public void updateRole(String sessionId, String userId, String role) {
-        WhiteboardSession session = sessionRepository.findById(sessionId)
-                .orElseThrow(() -> new RuntimeException("Session not found"));
-        session.getParticipants().forEach(p -> {
-            if (p.getUserId().equals(userId)) p.setRole(role);
-        });
-        sessionRepository.save(session);
+    /** OWNER-only: promote a member to ADMIN. */
+    public WhiteboardSession promoteToAdmin(String sessionId, String callerId, String targetUserId) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.PROMOTE_ADMIN, false);
+        applyRole(session, callerId, targetUserId, Role.ADMIN);
+        return sessionRepository.save(session);
     }
 
-    public void lockSession(String sessionId) {
-        toggleSession(sessionId, "INACTIVE");
+    /** OWNER-only: demote an ADMIN back to PARTICIPANT. */
+    public WhiteboardSession demoteFromAdmin(String sessionId, String callerId, String targetUserId) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.PROMOTE_ADMIN, false);
+        applyRole(session, callerId, targetUserId, Role.PARTICIPANT);
+        return sessionRepository.save(session);
     }
 
-    // ── RBAC helper ──────────────────────────────────────────────────────────
+    /** OWNER/ADMIN: assign the PRESENTER role. */
+    public WhiteboardSession assignPresenter(String sessionId, String callerId, String targetUserId) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.ASSIGN_PRESENTER, false);
+        applyRole(session, callerId, targetUserId, Role.PRESENTER);
+        return sessionRepository.save(session);
+    }
+
     /**
-     * Returns true if the user is allowed to draw (OWNER, ADMIN, EDITOR, PRESENTER).
-     * Viewers and Participants are read-only.
+     * OWNER-only: transfer ownership. The previous owner is demoted to ADMIN so
+     * there is never more than one OWNER.
      */
+    public WhiteboardSession transferOwnership(String sessionId, String callerId, String targetUserId) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.TRANSFER_OWNERSHIP, false);
+        Participant target = participant(session, targetUserId);
+        if (callerId.equals(targetUserId)) {
+            throw new IllegalArgumentException("Cannot transfer ownership to yourself");
+        }
+        session.getParticipants().forEach(p -> {
+            if (p.getUserId().equals(callerId)) p.setRole(Role.ADMIN.name());
+        });
+        target.setRole(Role.OWNER.name());
+        session.setCreatedBy(targetUserId);
+        return sessionRepository.save(session);
+    }
+
+    /**
+     * OWNER-only generic role assignment (cannot set OWNER — use transfer). Blocks
+     * self-escalation and changing the owner's role.
+     */
+    public WhiteboardSession updateRole(String sessionId, String callerId, String targetUserId, String roleStr) {
+        WhiteboardSession session =
+                authorizationService.authorize(sessionId, callerId, Permission.MANAGE_PERMISSIONS, false);
+        Role newRole = Role.fromString(roleStr);
+        if (newRole == Role.OWNER) {
+            throw new IllegalArgumentException("Use transfer-ownership to assign OWNER");
+        }
+        applyRole(session, callerId, targetUserId, newRole);
+        return sessionRepository.save(session);
+    }
+
     public boolean canEdit(String sessionId, String userId) {
-        WhiteboardSession session = sessionRepository.findById(sessionId)
-                .orElseThrow(() -> new RuntimeException("Session not found"));
+        WhiteboardSession session = findOrThrow(sessionId);
+        return authorizationService.canEditNow(session, userId);
+    }
+
+    // ── Internal helpers ────────────────────────────────────────────────────────
+    private WhiteboardSession findOrThrow(String sessionId) {
+        return sessionRepository.findById(sessionId)
+                .orElseThrow(() -> new NotFoundException("Session not found: " + sessionId));
+    }
+
+    private Participant participant(WhiteboardSession session, String userId) {
         return session.getParticipants().stream()
-                .anyMatch(p -> p.getUserId().equals(userId) &&
-                        Set.of("OWNER", "ADMIN", "EDITOR", "PRESENTER").contains(p.getRole()));
+                .filter(p -> p.getUserId().equals(userId))
+                .findFirst()
+                .orElseThrow(() -> new NotFoundException("User is not a member of this session"));
+    }
+
+    private Role roleOf(WhiteboardSession session, String userId) {
+        return Role.fromString(participant(session, userId).getRole());
+    }
+
+    /** Apply a role to a target with self-escalation and owner-protection guards. */
+    private void applyRole(WhiteboardSession session, String callerId, String targetUserId, Role newRole) {
+        Participant target = participant(session, targetUserId);
+        Role currentTargetRole = Role.fromString(target.getRole());
+
+        if (currentTargetRole == Role.OWNER) {
+            throw new AuthorizationException("Cannot change the owner's role");
+        }
+        // No self-escalation to a more privileged role.
+        if (callerId.equals(targetUserId)) {
+            Role callerRole = roleOf(session, callerId);
+            if (newRole.outranks(callerRole)) {
+                throw new AuthorizationException("Cannot promote yourself");
+            }
+        }
+        target.setRole(newRole.name());
     }
 }

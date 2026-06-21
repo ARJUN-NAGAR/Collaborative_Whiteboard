@@ -80,6 +80,20 @@ export const sessionAPI = {
   updateRole: (sessionId, userId, role) => fetch(`${BASE}/sessions/${sessionId}/role?userId=${userId}&role=${role}`, {
     method: 'PUT', headers: auth.headers(),
   }).then(r => r.ok),
+
+  // ── Owner / admin meeting lifecycle (authority enforced on the backend) ──
+  endMeeting:  (id) => fetch(`${BASE}/sessions/${id}/end`,        { method: 'POST', headers: auth.headers() }).then(r => r.ok ? r.json() : null),
+  activate:    (id) => fetch(`${BASE}/sessions/${id}/activate`,   { method: 'POST', headers: auth.headers() }).then(r => r.ok ? r.json() : null),
+  deactivate:  (id) => fetch(`${BASE}/sessions/${id}/deactivate`, { method: 'POST', headers: auth.headers() }).then(r => r.ok ? r.json() : null),
+  archive:     (id) => fetch(`${BASE}/sessions/${id}/archive`,    { method: 'POST', headers: auth.headers() }).then(r => r.ok ? r.json() : null),
+
+  lockBoard:   (id) => fetch(`${BASE}/sessions/${id}/lock`,   { method: 'POST', headers: auth.headers() }).then(r => r.ok),
+  unlockBoard: (id) => fetch(`${BASE}/sessions/${id}/unlock`, { method: 'POST', headers: auth.headers() }).then(r => r.ok),
+
+  promote:           (id, userId) => fetch(`${BASE}/sessions/${id}/promote?userId=${userId}`,            { method: 'POST', headers: auth.headers() }).then(r => r.ok),
+  demote:            (id, userId) => fetch(`${BASE}/sessions/${id}/demote?userId=${userId}`,             { method: 'POST', headers: auth.headers() }).then(r => r.ok),
+  assignPresenter:   (id, userId) => fetch(`${BASE}/sessions/${id}/assign-presenter?userId=${userId}`,   { method: 'POST', headers: auth.headers() }).then(r => r.ok),
+  transferOwnership: (id, userId) => fetch(`${BASE}/sessions/${id}/transfer-ownership?userId=${userId}`, { method: 'POST', headers: auth.headers() }).then(r => r.ok),
 };
 
 /* ── Chat ── */

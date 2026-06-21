@@ -22,6 +22,7 @@ import BoardSettings from './BoardSettings';
 import {
   Download, Hand, LayoutTemplate, LogOut,
   Moon, Sun, Settings, Bell, ChevronDown,
+  Power, Lock, Unlock, PlayCircle, PauseCircle,
 } from 'lucide-react';
 
 function WhiteboardAppInner({ session, user, onLeave }) {
@@ -44,6 +45,8 @@ function WhiteboardAppInner({ session, user, onLeave }) {
     incomingSignals,
     isConnected,
     meetingStatus,
+    boardLocked,
+    myRole,
     localHandRaised,
     toggleHandRaise,
     sendWebrtcSignal,
@@ -95,6 +98,28 @@ function WhiteboardAppInner({ session, user, onLeave }) {
     sendLeave({ type: 'USER_LEAVE', sessionId: session.id, userId: user.id, userName: user.name, userColor: user.color });
     onLeave();
   };
+
+  const isOwner = myRole === 'OWNER' || String(user.id) === String(session.createdBy);
+  const isModerator = isOwner || myRole === 'ADMIN';
+
+  const handleEndMeeting = useCallback(async () => {
+    if (!window.confirm('End this meeting for everyone? Collaboration will be disabled.')) return;
+    const res = await sessionAPI.endMeeting(session.id);
+    if (res) toast.success('Meeting ended for everyone');
+    else toast.error('Not authorized to end this meeting');
+  }, [session.id, toast]);
+
+  const handleToggleActive = useCallback(async () => {
+    const live = meetingStatus === 'ACTIVE';
+    const res = live ? await sessionAPI.deactivate(session.id) : await sessionAPI.activate(session.id);
+    if (res) toast.success(live ? 'Meeting deactivated' : 'Meeting reactivated');
+    else toast.error('Not authorized to change meeting state');
+  }, [meetingStatus, session.id, toast]);
+
+  const handleToggleLock = useCallback(async () => {
+    const ok = boardLocked ? await sessionAPI.unlockBoard(session.id) : await sessionAPI.lockBoard(session.id);
+    if (!ok) toast.error('Not authorized to lock the board');
+  }, [boardLocked, session.id, toast]);
 
   const handleInsertTemplateElement = useCallback((element) => {
     addElement(element);
@@ -209,6 +234,37 @@ function WhiteboardAppInner({ session, user, onLeave }) {
             <Hand size={15} />
           </button>
 
+          {isModerator && (
+            <button
+              className={`btn btn-sm btn-ghost`}
+              onClick={handleToggleLock}
+              title={boardLocked ? 'Unlock board' : 'Lock board'}
+            >
+              {boardLocked ? <Lock size={15} /> : <Unlock size={15} />}
+            </button>
+          )}
+
+          {isModerator && (
+            <button
+              className="btn btn-sm btn-ghost"
+              onClick={handleToggleActive}
+              title={meetingStatus === 'ACTIVE' ? 'Deactivate meeting' : 'Reactivate meeting'}
+            >
+              {meetingStatus === 'ACTIVE' ? <PauseCircle size={15} /> : <PlayCircle size={15} />}
+            </button>
+          )}
+
+          {isOwner && (
+            <button
+              className="btn btn-sm btn-ghost"
+              onClick={handleEndMeeting}
+              style={{ color: 'var(--danger, #ef4444)' }}
+              title="End meeting for everyone"
+            >
+              <Power size={15} />
+            </button>
+          )}
+
           <button className="btn btn-sm btn-primary" onClick={() => setShowInvite(true)}>
             Share
           </button>
@@ -248,19 +304,32 @@ function WhiteboardAppInner({ session, user, onLeave }) {
 
       {/* ─── Body ──────────────────────────────────────── */}
       <div className="whiteboard-body">
-        {meetingStatus !== 'ACTIVE' && (
+        {meetingStatus !== 'ACTIVE' && meetingStatus !== 'CREATED' && (
           <div className="meeting-overlay">
-            <h2>{meetingStatus === 'PAUSED' ? '⏸ Host Disconnected' : '🔴 Session Ended'}</h2>
+            <h2>
+              {meetingStatus === 'PAUSED'   ? '⏸ Host Disconnected'
+                : meetingStatus === 'INACTIVE' ? '🚫 Meeting Inactive'
+                : meetingStatus === 'ARCHIVED' ? '📁 Meeting Archived'
+                : '🔴 Session Ended'}
+            </h2>
             <p>
-              {meetingStatus === 'PAUSED'
-                ? 'Waiting for the host to reconnect. Your work is safe.'
+              {meetingStatus === 'PAUSED'    ? 'Waiting for the host to reconnect. Your work is safe.'
+                : meetingStatus === 'INACTIVE' ? 'Collaboration is disabled. The host can reactivate the meeting.'
+                : meetingStatus === 'ARCHIVED' ? 'This session is read-only historical state.'
                 : 'This collaboration session has been closed by the owner.'}
             </p>
-            {meetingStatus === 'ENDED' && (
-              <button className="btn btn-primary" style={{ marginTop: 8 }} onClick={handleLeave}>
-                Return to Lobby
-              </button>
-            )}
+            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+              {isModerator && (meetingStatus === 'INACTIVE' || meetingStatus === 'ENDED') && (
+                <button className="btn btn-secondary" onClick={handleToggleActive}>
+                  Reactivate Meeting
+                </button>
+              )}
+              {(meetingStatus === 'ENDED' || meetingStatus === 'ARCHIVED') && (
+                <button className="btn btn-primary" onClick={handleLeave}>
+                  Return to Lobby
+                </button>
+              )}
+            </div>
           </div>
         )}
 

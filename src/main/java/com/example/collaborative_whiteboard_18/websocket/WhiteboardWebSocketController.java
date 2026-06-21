@@ -2,6 +2,7 @@ package com.example.collaborative_whiteboard_18.websocket;
 
 import com.example.collaborative_whiteboard_18.model.ChatMessage;
 import com.example.collaborative_whiteboard_18.model.DrawingEvent;
+import com.example.collaborative_whiteboard_18.model.MeetingState;
 import com.example.collaborative_whiteboard_18.service.ChatService;
 import com.example.collaborative_whiteboard_18.service.DrawingService;
 import com.example.collaborative_whiteboard_18.service.SessionService;
@@ -60,12 +61,16 @@ public class WhiteboardWebSocketController {
             if (isOwner) {
                 // Start a 60-second grace period before pausing the meeting
                 ScheduledFuture<?> future = scheduler.schedule(() -> {
-                    sessionService.toggleSession(roomId, "PAUSED");
-                    WebSocketMessage msg = WebSocketMessage.builder()
-                            .type("MEETING_PAUSED")
-                            .sessionId(roomId)
-                            .build();
-                    messagingTemplate.convertAndSend("/topic/board/" + roomId, msg);
+                    try {
+                        sessionService.setState(roomId, MeetingState.PAUSED);
+                        WebSocketMessage msg = WebSocketMessage.builder()
+                                .type("MEETING_PAUSED")
+                                .sessionId(roomId)
+                                .build();
+                        messagingTemplate.convertAndSend("/topic/board/" + roomId, msg);
+                    } catch (RuntimeException ignored) {
+                        // Meeting was already ended/inactive; nothing to pause.
+                    }
                 }, 60, TimeUnit.SECONDS);
                 graceTimers.put(roomId, future);
             }
@@ -169,7 +174,7 @@ public class WhiteboardWebSocketController {
             // Restore to ACTIVE if it was PAUSED
             sessionService.getSession(message.getSessionId()).ifPresent(s -> {
                 if ("PAUSED".equals(s.getStatus())) {
-                    sessionService.toggleSession(message.getSessionId(), "ACTIVE");
+                    sessionService.setState(message.getSessionId(), MeetingState.ACTIVE);
                     WebSocketMessage resume = WebSocketMessage.builder()
                             .type("MEETING_RESUMED")
                             .sessionId(message.getSessionId())
