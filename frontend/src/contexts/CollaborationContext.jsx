@@ -14,6 +14,10 @@ export function CollaborationProvider({ children, session, user, onConnectionCha
   const [incomingSignals, setIncomingSignals] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
   const [meetingStatus, setMeetingStatus] = useState(session?.status || 'ACTIVE');
+  const [boardLocked, setBoardLocked] = useState(session?.locked || false);
+  const [myRole, setMyRole] = useState(
+    session?.participants?.find(p => String(p.userId) === String(user.id))?.role || 'PRESENTER'
+  );
   const { setElements, elementsRef } = useWhiteboard();
   
   const typingTimers = useRef({});
@@ -139,6 +143,50 @@ export function CollaborationProvider({ children, session, user, onConnectionCha
       case 'MEETING_ENDED':
         setMeetingStatus('ENDED');
         toast.error('This session has ended');
+        break;
+      case 'MEETING_STATE_CHANGED':
+        if (event.status) setMeetingStatus(event.status);
+        break;
+      case 'MEETING_INACTIVE':
+        setMeetingStatus('INACTIVE');
+        toast.warning('Meeting deactivated by host');
+        break;
+      case 'MEETING_ARCHIVED':
+        setMeetingStatus('ARCHIVED');
+        toast.info('Meeting archived (read-only)');
+        break;
+      case 'BOARD_LOCKED':
+        setBoardLocked(!!event.locked);
+        toast.info(event.locked ? '🔒 Board locked by host' : '🔓 Board unlocked');
+        break;
+      case 'ROLE_UPDATED':
+      case 'USER_PROMOTED':
+        if (String(event.targetUserId) === String(user.id) && event.role) {
+          setMyRole(event.role);
+          toast.success(`Your role is now ${event.role}`);
+        }
+        break;
+      case 'OWNERSHIP_TRANSFERRED':
+        if (String(event.newOwnerId) === String(user.id)) {
+          setMyRole('OWNER');
+          toast.success('You are now the meeting owner');
+        }
+        break;
+      case 'USER_REMOVED':
+        if (String(event.targetUserId) === String(user.id)) {
+          setMeetingStatus('ENDED');
+          toast.error('You were removed from the meeting');
+        } else {
+          setRemoteUsers(prev => {
+            const n = { ...prev };
+            delete n[event.targetUserId];
+            return n;
+          });
+        }
+        break;
+      case 'WORKSPACE_DELETED':
+        setMeetingStatus('ENDED');
+        toast.error('This workspace was deleted by the owner');
         break;
       case 'WEBRTC_SIGNAL':
         setIncomingSignals(event);
@@ -322,6 +370,8 @@ export function CollaborationProvider({ children, session, user, onConnectionCha
     incomingSignals,
     isConnected,
     meetingStatus,
+    boardLocked,
+    myRole,
     localHandRaised,
     toggleHandRaise,
     

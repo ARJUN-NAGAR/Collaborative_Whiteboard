@@ -3,32 +3,26 @@ package com.example.collaborative_whiteboard_18.controller;
 import com.example.collaborative_whiteboard_18.dto.CreateSessionRequest;
 import com.example.collaborative_whiteboard_18.dto.ToggleRequest;
 import com.example.collaborative_whiteboard_18.dto.UpdateElementsRequest;
+import com.example.collaborative_whiteboard_18.model.MeetingState;
 import com.example.collaborative_whiteboard_18.model.WhiteboardSession;
 import com.example.collaborative_whiteboard_18.service.SessionService;
+import com.example.collaborative_whiteboard_18.websocket.WebSocketMessage;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import java.security.Principal;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
 /**
- * REST endpoints:
+ * REST endpoints for session lifecycle and role management.
  *
- *  POST   /api/sessions
- *  GET    /api/sessions
- *  GET    /api/sessions/active
- *  GET    /api/sessions/analytics
- *  GET    /api/sessions/{id}
- *  PUT    /api/sessions/{id}/elements
- *  PUT    /api/sessions/{id}/toggle
- *  DELETE /api/sessions/{id}
- *  GET    /api/sessions/{id}/users
- *  POST   /api/sessions/join            (shareCode + userId params)
- *  POST   /api/sessions/{id}/leave
- *  POST   /api/sessions/{id}/remove-user
- *  PUT    /api/sessions/{id}/role
- *  POST   /api/sessions/{id}/lock
+ * Every mutating endpoint derives the caller from the authenticated JWT
+ * principal ({@link Principal#getName()} == userId). Authority is validated on
+ * the backend; the client cannot grant itself any capability.
  */
 @RestController
 @RequestMapping("/api/sessions")
@@ -36,6 +30,20 @@ import java.util.Optional;
 public class SessionController {
 
     private final SessionService sessionService;
+    private final SimpMessagingTemplate messagingTemplate;
+
+    private static String callerId(Principal principal) {
+        return principal != null ? principal.getName() : null;
+    }
+
+    private void broadcast(String sessionId, String type, Map<String, Object> extra) {
+        WebSocketMessage msg = WebSocketMessage.builder()
+                .type(type)
+                .sessionId(sessionId)
+                .build();
+        if (extra != null) msg.getAdditionalProperties().putAll(extra);
+        messagingTemplate.convertAndSend("/topic/board/" + sessionId, msg);
+    }
 
     // ── Create ──────────────────────────────────────────────────────────────
     @PostMapping
@@ -69,31 +77,80 @@ public class SessionController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    // ── Update ───────────────────────────────────────────────────────────────
+    // ── Elements ───────────────────────────────────────────────────────────────
     @PutMapping("/{id}/elements")
     public ResponseEntity<?> updateElements(@PathVariable String id,
                                             @RequestBody UpdateElementsRequest req) {
-        try {
-            return ResponseEntity.ok(sessionService.updateElements(id, req.getElements()));
-        } catch (RuntimeException e) {
-            return ResponseEntity.notFound().build();
-        }
+        return ResponseEntity.ok(sessionService.updateElements(id, req.getElements()));
     }
 
+    // ── Lifecycle ────────────────────────────────────────────────────────────
     @PutMapping("/{id}/toggle")
     public ResponseEntity<?> toggleSession(@PathVariable String id,
-                                           @RequestBody ToggleRequest req) {
-        try {
-            return ResponseEntity.ok(sessionService.toggleSession(id, req.resolvedStatus()));
-        } catch (RuntimeException e) {
-            return ResponseEntity.notFound().build();
-        }
+                                           @RequestBody ToggleRequest req,
+                                           Principal principal) {
+        MeetingState target = MeetingState.fromString(req.resolvedStatus());
+        WhiteboardSession s = sessionService.transitionState(id, callerId(principal), target);
+        broadcast(id, "MEETING_STATE_CHANGED", Map.of("status", s.getStatus()));
+        return ResponseEntity.ok(s);
+    }
+
+    @PostMapping("/{id}/end")
+    public ResponseEntity<?> endMeeting(@PathVariable String id, Principal principal) {
+        WhiteboardSession s = sessionService.transitionState(id, callerId(principal), MeetingState.ENDED);
+        broadcast(id, "MEETING_ENDED", null);
+        return ResponseEntity.ok(s);
+    }
+
+    @PostMapping("/{id}/activate")
+    public ResponseEntity<?> activate(@PathVariable String id, Principal principal) {
+        WhiteboardSession s = sessionService.transitionState(id, callerId(principal), MeetingState.ACTIVE);
+        broadcast(id, "MEETING_RESUMED", Map.of("status", s.getStatus()));
+        return ResponseEntity.ok(s);
+    }
+
+    @PostMapping("/{id}/deactivate")
+    public ResponseEntity<?> deactivate(@PathVariable String id, Principal principal) {
+        WhiteboardSession s = sessionService.transitionState(id, callerId(principal), MeetingState.INACTIVE);
+        broadcast(id, "MEETING_INACTIVE", Map.of("status", s.getStatus()));
+        return ResponseEntity.ok(s);
+    }
+
+    @PostMapping("/{id}/archive")
+    public ResponseEntity<?> archive(@PathVariable String id, Principal principal) {
+        WhiteboardSession s = sessionService.transitionState(id, callerId(principal), MeetingState.ARCHIVED);
+        broadcast(id, "MEETING_ARCHIVED", Map.of("status", s.getStatus()));
+        return ResponseEntity.ok(s);
+    }
+
+    // ── Board controls ───────────────────────────────────────────────────────
+    @PostMapping("/{id}/lock")
+    public ResponseEntity<?> lockSession(@PathVariable String id, Principal principal) {
+        sessionService.setLock(id, callerId(principal), true);
+        broadcast(id, "BOARD_LOCKED", Map.of("locked", true));
+        return ResponseEntity.ok(Map.of("locked", true));
+    }
+
+    @PostMapping("/{id}/unlock")
+    public ResponseEntity<?> unlockSession(@PathVariable String id, Principal principal) {
+        sessionService.setLock(id, callerId(principal), false);
+        broadcast(id, "BOARD_LOCKED", Map.of("locked", false));
+        return ResponseEntity.ok(Map.of("locked", false));
+    }
+
+    @PutMapping("/{id}/participant-editing")
+    public ResponseEntity<?> participantEditing(@PathVariable String id,
+                                                @RequestParam boolean enabled,
+                                                Principal principal) {
+        sessionService.setParticipantEditing(id, callerId(principal), enabled);
+        return ResponseEntity.ok(Map.of("participantEditingEnabled", enabled));
     }
 
     // ── Delete ───────────────────────────────────────────────────────────────
     @DeleteMapping("/{id}")
-    public ResponseEntity<?> deleteSession(@PathVariable String id) {
-        sessionService.deleteSession(id);
+    public ResponseEntity<?> deleteSession(@PathVariable String id, Principal principal) {
+        sessionService.deleteSession(id, callerId(principal));
+        broadcast(id, "WORKSPACE_DELETED", null);
         return ResponseEntity.ok("Session deleted");
     }
 
@@ -125,22 +182,67 @@ public class SessionController {
 
     @PostMapping("/{id}/remove-user")
     public ResponseEntity<?> removeUser(@PathVariable String id,
-                                        @RequestParam String userId) {
-        sessionService.removeUser(id, userId);
+                                        @RequestParam String userId,
+                                        Principal principal) {
+        sessionService.removeUser(id, callerId(principal), userId);
+        broadcast(id, "USER_REMOVED", Map.of("targetUserId", userId));
         return ResponseEntity.ok("User removed");
     }
 
+    // ── Role / ownership management ──────────────────────────────────────────────
     @PutMapping("/{id}/role")
     public ResponseEntity<?> updateRole(@PathVariable String id,
                                         @RequestParam String userId,
-                                        @RequestParam String role) {
-        sessionService.updateRole(id, userId, role);
+                                        @RequestParam String role,
+                                        Principal principal) {
+        sessionService.updateRole(id, callerId(principal), userId, role);
+        broadcast(id, "ROLE_UPDATED", roleEvent(userId, role));
         return ResponseEntity.ok("Role updated");
     }
 
-    @PostMapping("/{id}/lock")
-    public ResponseEntity<?> lockSession(@PathVariable String id) {
-        sessionService.lockSession(id);
-        return ResponseEntity.ok("Session locked");
+    @PostMapping("/{id}/promote")
+    public ResponseEntity<?> promote(@PathVariable String id,
+                                     @RequestParam String userId,
+                                     Principal principal) {
+        sessionService.promoteToAdmin(id, callerId(principal), userId);
+        broadcast(id, "USER_PROMOTED", roleEvent(userId, "ADMIN"));
+        return ResponseEntity.ok("User promoted to ADMIN");
+    }
+
+    @PostMapping("/{id}/demote")
+    public ResponseEntity<?> demote(@PathVariable String id,
+                                    @RequestParam String userId,
+                                    Principal principal) {
+        sessionService.demoteFromAdmin(id, callerId(principal), userId);
+        broadcast(id, "ROLE_UPDATED", roleEvent(userId, "PARTICIPANT"));
+        return ResponseEntity.ok("Admin demoted");
+    }
+
+    @PostMapping("/{id}/assign-presenter")
+    public ResponseEntity<?> assignPresenter(@PathVariable String id,
+                                             @RequestParam String userId,
+                                             Principal principal) {
+        sessionService.assignPresenter(id, callerId(principal), userId);
+        broadcast(id, "ROLE_UPDATED", roleEvent(userId, "PRESENTER"));
+        return ResponseEntity.ok("Presenter assigned");
+    }
+
+    @PostMapping("/{id}/transfer-ownership")
+    public ResponseEntity<?> transferOwnership(@PathVariable String id,
+                                               @RequestParam String userId,
+                                               Principal principal) {
+        sessionService.transferOwnership(id, callerId(principal), userId);
+        Map<String, Object> extra = new HashMap<>();
+        extra.put("newOwnerId", userId);
+        extra.put("previousOwnerId", callerId(principal));
+        broadcast(id, "OWNERSHIP_TRANSFERRED", extra);
+        return ResponseEntity.ok("Ownership transferred");
+    }
+
+    private static Map<String, Object> roleEvent(String userId, String role) {
+        Map<String, Object> extra = new HashMap<>();
+        extra.put("targetUserId", userId);
+        extra.put("role", role);
+        return extra;
     }
 }

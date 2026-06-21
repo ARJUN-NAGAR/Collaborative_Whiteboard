@@ -41,11 +41,30 @@ public class WhiteboardSession {
 
     private List<Map<String, Object>> elements;  // persisted canvas elements
 
+    /** When true the board is read-only for everyone except OWNER/ADMIN. */
+    private Boolean locked;
+
+    /** When true PARTICIPANT-role users are granted limited editing. */
+    private Boolean participantEditingEnabled;
+
     /**
      * Convenience boolean for frontend and repository queries.
      * Returns true when status is ACTIVE or CREATED.
      */
     public boolean isActive() {
         return "ACTIVE".equals(status) || "CREATED".equals(status);
+    }
+
+    /** Parsed lifecycle state; never null (defaults to ACTIVE for legacy rows). */
+    public MeetingState lifecycleState() {
+        return MeetingState.fromString(status);
+    }
+
+    public boolean isLocked() {
+        return Boolean.TRUE.equals(locked);
+    }
+
+    public boolean isParticipantEditingEnabled() {
+        return Boolean.TRUE.equals(participantEditingEnabled);
     }
 }

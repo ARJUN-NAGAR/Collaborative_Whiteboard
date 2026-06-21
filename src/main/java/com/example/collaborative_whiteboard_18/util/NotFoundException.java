@@ -1,0 +1,11 @@
+package com.example.collaborative_whiteboard_18.util;
+
+/**
+ * Thrown when a referenced resource (session, participant) does not exist.
+ * Mapped to HTTP 404 by {@link GlobalExceptionHandler}.
+ */
+public class NotFoundException extends RuntimeException {
+    public NotFoundException(String message) {
+        super(message);
+    }
+}
